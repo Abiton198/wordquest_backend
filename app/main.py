@@ -23,12 +23,16 @@ app = FastAPI(
     description="WordQuest puzzle generation and gameplay API",
     lifespan=lifespan,
 )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
+    allow_origins=[
+        "https://wordquest2.netlify.app",
+        *settings.cors_origin_list,
+    ],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(categories.router, prefix=settings.api_v1_prefix)
