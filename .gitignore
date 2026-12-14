@@ -10,3 +10,24 @@ wordquest.db
 __pycache__/
 .pytest_cache/
 .idea/
+data/linguabase/
+secrets/
+
+# Python
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+
+# Environment secrets
+.env.*
+!.env.example
+
+# Local datasets and audit outputs
+audit_results.txt
+
+# Local development
+.mypy_cache/
+.ruff_cache/
