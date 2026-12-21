@@ -1,11 +1,18 @@
-"""Central model exports used by Alembic and application startup.
+"""Central model exports.
 
-Importing the models here ensures SQLAlchemy registers every table—including
-WordCategory—on the shared declarative metadata before Alembic inspects it.
+Importing these models ensures SQLAlchemy metadata and Alembic can discover
+all WordQuest database tables.
 """
 
 from app.models.content import Category, Subcategory, Word, WordCategory
 from app.models.puzzle import Puzzle, PuzzleWord
+from app.models.player import (
+    PlayerAccount,
+    PlayerDevice,
+    TokenWallet,
+    TokenTransaction,
+    PuzzlePlay,
+)
 
 __all__ = [
     "Category",
@@ -14,4 +21,9 @@ __all__ = [
     "WordCategory",
     "Puzzle",
     "PuzzleWord",
+    "PlayerAccount",
+    "PlayerDevice",
+    "TokenWallet",
+    "TokenTransaction",
+    "PuzzlePlay",
 ]
