@@ -1,17 +1,20 @@
 """Central model exports.
 
-Importing these models ensures SQLAlchemy metadata and Alembic can discover
-all WordQuest database tables.
+Importing these models here ensures SQLAlchemy metadata includes all
+application tables when Alembic loads Base.metadata.
 """
 
 from app.models.content import Category, Subcategory, Word, WordCategory
 from app.models.puzzle import Puzzle, PuzzleWord
 from app.models.player import (
+    AccessCode,
+    AccessCodeAttempt,
+    DeviceAccessGrant,
     PlayerAccount,
     PlayerDevice,
-    TokenWallet,
-    TokenTransaction,
     PuzzlePlay,
+    TokenTransaction,
+    TokenWallet,
 )
 
 __all__ = [
@@ -26,4 +29,7 @@ __all__ = [
     "TokenWallet",
     "TokenTransaction",
     "PuzzlePlay",
+    "AccessCode",
+    "AccessCodeAttempt",
+    "DeviceAccessGrant",
 ]

@@ -29,12 +29,15 @@ from app.db.session import get_db
 from app.models.content import Word, WordCategory
 from app.models.puzzle import Puzzle, PuzzleWord
 from app.models.player import (
+    AccessCode,
+    DeviceAccessGrant,
     PlayerAccount,
     PlayerDevice,
     PuzzlePlay,
     TokenTransaction,
     TokenWallet,
 )
+from app.services.access_codes import as_utc, code_is_usable
 from app.schemas.puzzle import (
     GeneratePuzzleRequest,
     PuzzleRead,
@@ -419,6 +422,7 @@ def _metered_create(
 
         player = None
         wallet = None
+        access_code = None
         access_type = "free"
 
         if remaining_free > 0:
@@ -426,61 +430,187 @@ def _metered_create(
             device.free_plays_used += 1
 
         else:
-            # Purchased tokens are available only to a linked, authenticated
-            # player. A guest cannot spend another person's wallet.
-            player = _get_optional_firebase_player(
-                db,
-                authorization,
-                device,
+            # An activated access code takes priority over the device
+            # owner's personal wallet. This allows guest devices to play
+            # using a code without signing in.
+            grant = db.scalar(
+                select(DeviceAccessGrant)
+                .where(
+                    DeviceAccessGrant.device_id == device.id,
+                    DeviceAccessGrant.is_active.is_(True),
+                )
+                .with_for_update()
             )
 
-            wallet = _get_or_create_wallet(db, player)
+            access_code = None
 
-            puzzles_per_token = settings.puzzles_per_token
-
-            if puzzles_per_token < 1:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Puzzle token configuration is invalid.",
+            if grant is not None:
+                access_code = db.scalar(
+                    select(AccessCode)
+                    .where(AccessCode.id == grant.access_code_id)
+                    .with_for_update()
                 )
 
-            if wallet.puzzle_credits_remaining > 0:
-                wallet.puzzle_credits_remaining -= 1
-
-            elif wallet.balance > 0:
-                # Exchange one whole token into the configured number of
-                # puzzle credits, then consume one credit for this puzzle.
-                wallet.balance -= 1
-                wallet.puzzle_credits_remaining = puzzles_per_token - 1
-
-                db.add(
-                    TokenTransaction(
-                        player_id=player.id,
-                        wallet_id=wallet.id,
-                        amount=-1,
-                        transaction_type="puzzle_play",
-                        description=(
-                            "One token exchanged for "
-                            f"{puzzles_per_token} puzzle plays"
+                # A broken, expired, revoked or inactive grant must never
+                # silently fall through to the player's personal wallet.
+                if access_code is None or not code_is_usable(access_code):
+                    grant.is_active = False
+                    db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail=(
+                            "Your activated access code is no longer valid. "
+                            "Activate another code or sign in to use your wallet."
                         ),
-                        idempotency_key=f"puzzle-play:{idempotency_key}",
-                        metadata_json={
-                            "puzzles_per_token": puzzles_per_token,
-                            "puzzle_id_pending": True,
-                        },
+                    )
+
+                player = db.scalar(
+                    select(PlayerAccount).where(
+                        PlayerAccount.id == access_code.owner_player_id
                     )
                 )
 
+                if player is None:
+                    grant.is_active = False
+                    db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail="The access-code owner account is unavailable.",
+                    )
+
+                from datetime import datetime, timezone
+
+                grant.last_used_at = datetime.now(timezone.utc)
+
+                if access_code.mode == "prepaid":
+                    if access_code.remaining_credits < 1:
+                        grant.is_active = False
+                        db.commit()
+                        raise HTTPException(
+                            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                            detail=(
+                                "This prepaid access code has no credits "
+                                "remaining. Activate another code to continue."
+                            ),
+                        )
+
+                    # The credits were reserved from the owner's wallet
+                    # when this prepaid code was created.
+                    access_code.remaining_credits -= 1
+                    access_code.used_credits += 1
+                    access_type = "code_prepaid"
+
+                elif access_code.mode == "shared_wallet":
+                    # Shared-wallet codes use the owner's normal wallet.
+                    wallet = _get_or_create_wallet(db, player)
+                    puzzles_per_token = settings.puzzles_per_token
+
+                    if puzzles_per_token < 1:
+                        raise HTTPException(
+                            status_code=500,
+                            detail="Puzzle token configuration is invalid.",
+                        )
+
+                    if wallet.puzzle_credits_remaining > 0:
+                        wallet.puzzle_credits_remaining -= 1
+
+                    elif wallet.balance > 0:
+                        wallet.balance -= 1
+                        wallet.puzzle_credits_remaining = puzzles_per_token - 1
+
+                        db.add(
+                            TokenTransaction(
+                                player_id=player.id,
+                                wallet_id=wallet.id,
+                                amount=-1,
+                                transaction_type="puzzle_play",
+                                description=(
+                                    "One token exchanged for "
+                                    f"{puzzles_per_token} puzzle plays "
+                                    "through a shared access code"
+                                ),
+                                idempotency_key=(
+                                    f"puzzle-play:{idempotency_key}"
+                                ),
+                                metadata_json={
+                                    "puzzles_per_token": puzzles_per_token,
+                                    "access_code_id": access_code.id,
+                                    "puzzle_id_pending": True,
+                                },
+                            )
+                        )
+
+                    else:
+                        raise HTTPException(
+                            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                            detail=(
+                                "The shared wallet has no puzzle credits "
+                                "or tokens remaining."
+                            ),
+                        )
+
+                    access_code.used_credits += 1
+                    access_type = "code_wallet"
+
+                else:
+                    raise HTTPException(
+                        status_code=500,
+                        detail="The access-code mode is invalid.",
+                    )
+
             else:
-                raise HTTPException(
-                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                    detail=(
-                        "You have no puzzle credits or tokens remaining. "
-                        "Purchase tokens to continue playing."
-                    ),
+                # No activated code: retain the original authenticated
+                # personal-wallet payment flow.
+                player = _get_optional_firebase_player(
+                    db,
+                    authorization,
+                    device,
                 )
 
-            access_type = "token"
+                wallet = _get_or_create_wallet(db, player)
+                puzzles_per_token = settings.puzzles_per_token
+
+                if puzzles_per_token < 1:
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Puzzle token configuration is invalid.",
+                    )
+
+                if wallet.puzzle_credits_remaining > 0:
+                    wallet.puzzle_credits_remaining -= 1
+
+                elif wallet.balance > 0:
+                    wallet.balance -= 1
+                    wallet.puzzle_credits_remaining = puzzles_per_token - 1
+
+                    db.add(
+                        TokenTransaction(
+                            player_id=player.id,
+                            wallet_id=wallet.id,
+                            amount=-1,
+                            transaction_type="puzzle_play",
+                            description=(
+                                "One token exchanged for "
+                                f"{puzzles_per_token} puzzle plays"
+                            ),
+                            idempotency_key=f"puzzle-play:{idempotency_key}",
+                            metadata_json={
+                                "puzzles_per_token": puzzles_per_token,
+                                "puzzle_id_pending": True,
+                            },
+                        )
+                    )
+
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail=(
+                            "You have no puzzle credits or tokens remaining. "
+                            "Purchase tokens to continue playing."
+                        ),
+                    )
+
+                access_type = "token"
 
         # Generate only after access has been confirmed. _create_puzzle()
         # flushes but does not commit, preserving transaction atomicity.
@@ -492,7 +622,7 @@ def _metered_create(
         )
 
         # Store the actual puzzle ID in the token transaction metadata.
-        if access_type == "token" and wallet is not None:
+        if access_type in ("token", "code_wallet") and wallet is not None:
             transaction = db.scalar(
                 select(TokenTransaction).where(
                     TokenTransaction.idempotency_key
@@ -504,6 +634,9 @@ def _metered_create(
                 transaction.metadata_json = {
                     "puzzles_per_token": settings.puzzles_per_token,
                     "puzzle_id": puzzle.id,
+                    "access_code_id": (
+                        access_code.id if access_code is not None else None
+                    ),
                 }
 
         db.add(
@@ -512,6 +645,9 @@ def _metered_create(
                 player_id=player.id if player else device.player_id,
                 device_id=device.id,
                 access_type=access_type,
+                access_code_id=(
+                    access_code.id if access_code is not None else None
+                ),
                 idempotency_key=idempotency_key,
                 request_hash=request_fingerprint,
             )

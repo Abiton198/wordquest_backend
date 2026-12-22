@@ -126,14 +126,19 @@ class TokenQuoteRequest(BaseModel):
 
     tokens: int = Field(ge=1, le=10000)
 
-
 class TokenQuoteRead(BaseModel):
     """Complete purchase quote returned before checkout.
 
     All monetary values are expressed in the smallest currency unit.
-    For ZAR, the values are cents.
+    For ZAR, these values are cents.
 
-    The quote does not itself process a payment or credit a wallet.
+    price_per_token_cents:
+        Effective price per token after any applicable discount.
+
+    price_per_puzzle_cents:
+        Effective price per puzzle start after any applicable discount.
+
+    The quote does not process payment or credit a wallet.
     """
 
     tokens: int
@@ -146,6 +151,9 @@ class TokenQuoteRead(BaseModel):
 
     total_price_cents: int
     savings_cents: int
+
+    price_per_token_cents: int
+    price_per_puzzle_cents: int
 
 
 class TokenTransactionRead(BaseModel):

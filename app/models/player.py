@@ -24,6 +24,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -333,7 +334,7 @@ class PuzzlePlay(Base):
             name="uq_puzzle_plays_puzzle",
         ),
         CheckConstraint(
-            "access_type IN ('free', 'token')",
+            "access_type IN ('free', 'token', 'code_prepaid', 'code_wallet')",
             name="ck_puzzle_plays_access_type",
         ),
         Index(
@@ -344,6 +345,11 @@ class PuzzlePlay(Base):
         Index(
             "ix_puzzle_plays_player_created",
             "player_id",
+            "created_at",
+        ),
+        Index(
+            "ix_puzzle_plays_access_code_created",
+            "access_code_id",
             "created_at",
         ),
     )
@@ -369,6 +375,12 @@ class PuzzlePlay(Base):
         nullable=False,
     )
 
+    # Set only when a puzzle is funded through a shared or prepaid access code.
+    access_code_id: Mapped[str | None] = mapped_column(
+        ForeignKey("access_codes.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
     access_type: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -388,4 +400,268 @@ class PuzzlePlay(Base):
         DateTime(timezone=True),
         default=utc_now,
         nullable=False,
+    )
+
+
+class AccessCode(Base):
+    """A shareable six-digit code owned and managed by a registered player.
+
+    The plaintext code is shown only once when created or refreshed.
+    Only its HMAC-SHA256 digest is stored in code_hash.
+
+    Modes:
+        prepaid: a fixed number of puzzle credits is reserved for this code.
+        shared_wallet: each use consumes a puzzle credit from the owner's
+            normal wallet. The code itself has no separate credit allocation.
+
+    For prepaid codes, allocated_credits always equals the sum of remaining
+    and used credits. For shared-wallet codes, used_credits is an audit count.
+    """
+
+    __tablename__ = "access_codes"
+
+    __table_args__ = (
+        UniqueConstraint("code_hash", name="uq_access_codes_code_hash"),
+        CheckConstraint(
+            "mode IN ('prepaid', 'shared_wallet')",
+            name="ck_access_codes_mode",
+        ),
+        CheckConstraint(
+            "("
+            "mode = 'shared_wallet' AND allocated_credits = 0 "
+            "AND remaining_credits = 0"
+            ") OR ("
+            "mode = 'prepaid' AND allocated_credits >= 0 "
+            "AND remaining_credits >= 0 AND used_credits >= 0 "
+            "AND allocated_credits = remaining_credits + used_credits"
+            ")",
+            name="ck_access_codes_credit_accounting",
+        ),
+        CheckConstraint(
+            "allocated_credits >= 0 AND remaining_credits >= 0 "
+            "AND used_credits >= 0",
+            name="ck_access_codes_credits_nonnegative",
+        ),
+        Index(
+            "ix_access_codes_owner_created",
+            "owner_player_id",
+            "created_at",
+        ),
+        Index(
+            "ix_access_codes_active_expiry",
+            "is_active",
+            "expires_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=new_id,
+    )
+
+    # The registered account that created and controls this code.
+    owner_player_id: Mapped[str] = mapped_column(
+        ForeignKey("player_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # HMAC-SHA256 digest of the six-digit code; never store the raw code.
+    code_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    # Either "prepaid" or "shared_wallet".
+    mode: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    # Optional owner-friendly name, e.g. "Family" or "School group".
+    label: Mapped[str | None] = mapped_column(
+        String(80),
+        nullable=True,
+    )
+
+    # Prepaid codes reserve credits from the owner's wallet.
+    # Shared-wallet codes keep these two allocation fields at zero.
+    allocated_credits: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    remaining_credits: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    # Counts successful puzzle starts made through this code.
+    used_credits: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    # Revocation is a soft state change so usage history remains available.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+
+    # A code may optionally stop working automatically after this timestamp.
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+
+class DeviceAccessGrant(Base):
+    """Records that a browser/device has activated a particular access code.
+
+    The grant avoids asking the player to re-enter the code for every puzzle.
+    It is not a permanent bypass: puzzle generation must still check that the
+    linked code is active, unexpired and has sufficient credits.
+
+    A device may have multiple historical grants for different codes, but
+    there can be only one row for each device/code pair.
+    """
+
+    __tablename__ = "device_access_grants"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "device_id",
+            "access_code_id",
+            name="uq_device_access_grants_device_code",
+        ),
+        Index(
+            "ix_device_access_grants_device_active",
+            "device_id",
+            "is_active",
+        ),
+        Index(
+            "ix_device_access_grants_code",
+            "access_code_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=new_id,
+    )
+
+    device_id: Mapped[str] = mapped_column(
+        ForeignKey("player_devices.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    access_code_id: Mapped[str] = mapped_column(
+        ForeignKey("access_codes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # Activating another code can deactivate the previous device grant.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+class AccessCodeAttempt(Base):
+    """Track failed access-code attempts without storing sensitive values.
+
+    Each row represents a rate-limit bucket identified by a keyed hash
+    derived from a device ID.
+
+    The raw IP address and entered access code are never stored.
+
+    A temporary lockout is applied after repeated failed attempts.
+    Successful verification resets the failure counter.
+    """
+
+    __tablename__ = "access_code_attempts"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "attempt_key",
+            name="uq_access_code_attempts_attempt_key",
+        ),
+        CheckConstraint(
+            "failed_attempts >= 0",
+            name="ck_access_code_attempts_nonnegative",
+        ),
+        Index(
+            "ix_access_code_attempts_locked_until",
+            "locked_until",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=new_id,
+    )
+
+    # Keyed digest of device identity.
+    # Never store the original device token here.
+    attempt_key: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    failed_attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    last_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )

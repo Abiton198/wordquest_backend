@@ -1,0 +1,79 @@
+"""Public request and response schemas for shareable access codes."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class AccessCodeCreateRequest(BaseModel):
+    """Create either a prepaid code or a shared-wallet code.
+
+    Prepaid codes require a positive number of credits.
+    Shared-wallet codes do not reserve credits.
+    """
+
+    mode: Literal["prepaid", "shared_wallet"]
+    label: str | None = Field(default=None, max_length=80)
+    credits: int | None = Field(default=None, ge=1, le=100000)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_mode(self):
+        if self.mode == "prepaid" and self.credits is None:
+            raise ValueError("Prepaid codes require a credit allocation.")
+
+        if self.mode == "shared_wallet" and self.credits is not None:
+            raise ValueError("Shared-wallet codes cannot have an allocation.")
+
+        if self.expires_at is not None and self.expires_at.tzinfo is None:
+            raise ValueError("Expiration timestamps must include a timezone.")
+
+        return self
+
+
+class AccessCodeActivationRequest(BaseModel):
+    """Six-digit code submitted by a device."""
+
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class AccessCodeRead(BaseModel):
+    """Owner-visible code details. The secret code is never included."""
+
+    id: str
+    mode: str
+    label: str | None
+    allocated_credits: int
+    remaining_credits: int
+    used_credits: int
+    is_active: bool
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AccessCodeCreatedRead(AccessCodeRead):
+    """Creation/refresh response. Plaintext code is returned only once."""
+
+    code: str
+
+
+class AccessCodeActivationRead(BaseModel):
+    """Safe device-facing activation status."""
+
+    active: bool
+    mode: Literal["prepaid", "shared_wallet"] | None = None
+    label: str | None = None
+    remaining_credits: int | None = None
+    message: str
+
+
+class AccessCodeActionRead(BaseModel):
+    """Simple response for revoke/deactivate actions."""
+
+    success: bool
+    message: str
+    refunded_credits: int = 0

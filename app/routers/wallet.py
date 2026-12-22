@@ -189,8 +189,9 @@ def create_purchase_quote(
         discount_cents=quote.discount_cents,
         total_price_cents=quote.total_price_cents,
         savings_cents=quote.savings_cents,
+        price_per_token_cents=quote.price_per_token_cents,
+        price_per_puzzle_cents=quote.price_per_puzzle_cents,
     )
-
 
 @router.get(
     "/transactions",

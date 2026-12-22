@@ -1,12 +1,12 @@
 
 """Central configuration for the WordQuest API.
 
-All commercial settings are environment variables so that prices, discounts,
+Commercial settings are environment variables so prices, discounts,
 free-play allowances and token conversion rates can be changed without
 modifying application code.
 
-Production secrets and database credentials must be configured in the
-deployment environment, not committed to source control.
+Production secrets and database credentials belong in the deployment
+environment and must never be committed to source control.
 """
 
 from pydantic import field_validator
@@ -34,34 +34,29 @@ class Settings(BaseSettings):
     # Player access and free-play configuration
     # ---------------------------------------------------------
 
-    # Every newly registered device receives this many free plays.
-    # The allowance is stored in the database, not browser storage.
+    # Free puzzle starts granted to each newly registered device.
     free_puzzle_plays: int = 5
 
-    # The number of puzzles granted by one purchased token.
+    # One purchased token grants this many puzzle starts.
     puzzles_per_token: int = 2
 
     # ---------------------------------------------------------
     # Token pricing configuration
     # ---------------------------------------------------------
 
-    # Initial illustrative price: R10.00 per token.
-    # Change this through TOKEN_BASE_PRICE_CENTS in deployment settings.
-    token_base_price_cents: int = 1000
+    # Base price of one token in the smallest currency unit.
+    # ZAR uses cents: 50 means R0.50 per token.
+    token_base_price_cents: int = 50
 
-    # Initial currency. All prices are stored in cents.
+    # Currency used for the configured base token price.
     token_currency: str = "ZAR"
 
-    # JSON discount tiers, ordered by minimum token quantity.
-    #
-    # Example:
-    # [
-    #   {"minimum_tokens": 1, "discount_percent": 0},
-    #   {"minimum_tokens": 10, "discount_percent": 5},
-    #   {"minimum_tokens": 25, "discount_percent": 10}
-    # ]
-    #
-    # The pricing service validates these values before calculating quotes.
+    # Minimum permitted checkout amount in cents.
+    # At R0.50 per token, this permits a one-token purchase.
+    min_purchase_cents: int = 50
+
+    # Bulk discounts are applied to the base purchase amount.
+    # Change these tiers without modifying application code.
     token_discount_tiers: str = (
         '[{"minimum_tokens":1,"discount_percent":0},'
         '{"minimum_tokens":10,"discount_percent":5},'
@@ -75,9 +70,20 @@ class Settings(BaseSettings):
     # Authentication configuration
     # ---------------------------------------------------------
 
-    # Firebase project ID used to verify Google/Firebase ID tokens.
-    # Configure FIREBASE_PROJECT_ID in your deployment environment.
     firebase_project_id: str | None = None
+
+    # ---------------------------------------------------------
+    # Shareable access-code security
+    # ---------------------------------------------------------
+
+    # Strong private HMAC secret for six-digit access codes.
+    # Keep this identical across all backend instances.
+    # Do not change it casually: existing codes depend on it.
+    access_code_pepper: str | None = None
+
+    # ---------------------------------------------------------
+    # Pydantic settings configuration
+    # ---------------------------------------------------------
 
     model_config = SettingsConfigDict(
         env_file=".env.local",

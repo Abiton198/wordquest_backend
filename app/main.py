@@ -17,7 +17,7 @@ from app.db.base import Base
 from app.db.session import engine
 from app import models  # noqa: F401 - register all SQLAlchemy models
 
-from app.routers import categories, puzzles, players, wallet
+from app.routers import categories, puzzles, players, wallet, access_codes
 
 
 @asynccontextmanager
@@ -75,6 +75,11 @@ app.include_router(
 
 app.include_router(
     wallet.router,
+    prefix=settings.api_v1_prefix,
+)
+
+app.include_router(
+    access_codes.router,
     prefix=settings.api_v1_prefix,
 )
 
