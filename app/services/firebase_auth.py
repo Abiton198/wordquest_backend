@@ -1,22 +1,16 @@
-
 """Firebase authentication verification for WordQuest.
 
-The frontend signs users in through Firebase Authentication and sends the
-resulting Firebase ID token to this API.
+The frontend sends Firebase ID tokens to the backend.
+The Firebase Admin SDK verifies the token before WordQuest
+uses its UID to identify a registered player.
 
-The backend verifies the token cryptographically using Firebase Admin.
-Only verified token claims are used to identify a player.
-
-Credentials:
-    In Google Cloud Run, use an attached service account with permission
-    to verify Firebase Authentication tokens.
-
-    Locally, use Application Default Credentials or configure a Firebase
-    service account through GOOGLE_APPLICATION_CREDENTIALS.
-
-    FIREBASE_PROJECT_ID must match the Firebase project.
+Security:
+    - Never log Firebase ID tokens.
+    - Never log Authorization headers.
+    - Log only exception types and error codes for diagnostics.
 """
 
+import logging
 from functools import lru_cache
 
 import firebase_admin
@@ -26,20 +20,16 @@ from fastapi import HTTPException, status
 from app.core.config import settings
 
 
+# Use structured, limited diagnostics without exposing credentials.
+logger = logging.getLogger(__name__)
+
+
 @lru_cache(maxsize=1)
 def get_firebase_app():
     """Initialize or retrieve the Firebase Admin application.
 
-    Initialization is lazy: importing this module does not require Firebase
-    credentials. Credentials are only needed when a protected endpoint is
-    called.
-
-    Returns:
-        The initialized Firebase Admin application.
-
-    Raises:
-        RuntimeError: If the Firebase project ID is not configured or
-            initialization fails.
+    Cloud Run uses its attached service account through
+    Application Default Credentials.
     """
     if not settings.firebase_project_id:
         raise RuntimeError(
@@ -47,12 +37,10 @@ def get_firebase_app():
         )
 
     try:
-        # Reuse the default app if another module already initialized it.
+        # Reuse the default app if it has already been initialized.
         try:
             app = firebase_admin.get_app()
         except ValueError:
-            # Cloud Run can use its attached service account. Local
-            # development can use GOOGLE_APPLICATION_CREDENTIALS.
             credential = credentials.ApplicationDefault()
 
             app = firebase_admin.initialize_app(
@@ -66,47 +54,68 @@ def get_firebase_app():
 
     except Exception as exc:
         raise RuntimeError(
-            "Firebase Admin could not be initialized. "
-            "Check the project ID and service-account credentials."
+            "Firebase Admin initialization failed"
         ) from exc
 
 
 def verify_firebase_id_token(id_token: str) -> dict:
-    """Verify a Firebase ID token and return its trusted claims.
+    """Verify a Firebase ID token and return trusted claims.
 
-    Args:
-        id_token: The bearer token supplied by the frontend.
-
-    Returns:
-        Verified Firebase token claims, including uid and optional profile
-        information.
-
-    Raises:
-        HTTPException: If the token is invalid, expired or revoked.
+    The verification and revocation-check stages are separated
+    so Cloud Run logs can identify which stage is failing.
+    The token itself is never written to logs.
     """
+
+    # Stage 1: Initialize Firebase Admin.
     try:
         app = get_firebase_app()
 
+    except Exception as exc:
+        cause = exc.__cause__
+
+        logger.error(
+            "Firebase Admin initialization failed: "
+            "exception_type=%s cause_type=%s",
+            type(exc).__name__,
+            type(cause).__name__ if cause else "none",
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firebase authentication service is unavailable",
+        ) from exc
+
+    # Stage 2: Verify token signature, audience, expiry and revocation.
+    try:
         claims = auth.verify_id_token(
             id_token,
             app=app,
             check_revoked=True,
         )
 
-        if not claims.get("uid"):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication token has no user identity",
-            )
-
-        return claims
-
-    except HTTPException:
-        raise
-
     except Exception as exc:
-        # Do not expose Firebase internals or credential details to clients.
+        logger.error(
+            "Firebase ID token verification failed: "
+            "exception_type=%s error_code=%s",
+            type(exc).__name__,
+            getattr(exc, "code", "not_available"),
+        )
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
         ) from exc
+
+    # Stage 3: Confirm the verified token contains a Firebase UID.
+    if not claims.get("uid"):
+        logger.error(
+            "Firebase ID token verification succeeded "
+            "but the UID claim was missing"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has no user identity",
+        )
+
+    return claims
