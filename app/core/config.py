@@ -52,8 +52,8 @@ class Settings(BaseSettings):
     token_currency: str = "ZAR"
 
     # Minimum permitted checkout amount in cents.
-    # At R0.50 per token, this permits a one-token purchase.
-    min_purchase_cents: int = 50
+    # R20.00 minimum after any applicable bulk discount.
+    min_purchase_cents: int = 2000
 
     # Bulk discounts are applied to the base purchase amount.
     # Change these tiers without modifying application code.

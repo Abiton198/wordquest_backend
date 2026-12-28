@@ -139,20 +139,9 @@ def calculate_token_quote(token_quantity: int) -> TokenPriceQuote:
     if not settings.token_currency:
         raise ValueError("TOKEN_CURRENCY must be configured")
 
-    # The minimum is checked against the undiscounted base amount.
-    # This prevents a discount from changing the minimum package rule.
+    # Calculate the undiscounted amount first. The minimum purchase
+    # will be checked against the final discounted amount below.
     base_price = token_quantity * settings.token_base_price_cents
-
-    if base_price < settings.min_purchase_cents:
-        minimum_tokens = (
-            settings.min_purchase_cents
-            + settings.token_base_price_cents
-            - 1
-        ) // settings.token_base_price_cents
-
-        raise ValueError(
-            f"The minimum purchase is {minimum_tokens} token(s)"
-        )
 
     tiers = get_discount_tiers()
 
@@ -170,6 +159,16 @@ def calculate_token_quote(token_quantity: int) -> TokenPriceQuote:
     ) // 100
 
     final_price = base_price - discount_cents
+
+    # Enforce the minimum against the actual amount payable after discounts.
+    # A quote below the configured minimum must never reach checkout.
+    if final_price < settings.min_purchase_cents:
+        raise ValueError(
+            "The minimum purchase amount is "
+            f"{settings.min_purchase_cents / 100:.2f} "
+            f"{settings.token_currency}"
+        )
+
     puzzle_quantity = token_quantity * settings.puzzles_per_token
 
     # Effective unit costs are rounded to the nearest cent.
