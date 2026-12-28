@@ -37,7 +37,10 @@ from app.schemas.player import (
     WalletRead,
 )
 from app.services.player_auth import get_current_player
-from app.services.pricing import calculate_token_quote
+from app.services.pricing import (
+    calculate_token_quote,
+    calculate_token_quote_for_budget,
+)
 
 router = APIRouter(
     prefix="/wallet",
@@ -172,7 +175,15 @@ def create_purchase_quote(
             If the configured pricing service rejects the quantity.
     """
     try:
-        quote = calculate_token_quote(payload.tokens)
+        # Calculate the quote using the customer's selected method.
+        # The pricing service remains responsible for all validation,
+        # bonus calculations and final payable amounts.
+        if payload.tokens is not None:
+            quote = calculate_token_quote(payload.tokens)
+        else:
+            quote = calculate_token_quote_for_budget(
+                payload.amount_cents
+            )
 
     except ValueError as exc:
         raise HTTPException(
@@ -182,9 +193,12 @@ def create_purchase_quote(
 
     return TokenQuoteRead(
         tokens=quote.tokens,
+        bonus_tokens=quote.bonus_tokens,
+        total_tokens=quote.total_tokens,
         puzzles=quote.puzzles,
         currency=quote.currency,
         base_price_cents=quote.base_price_cents,
+        bonus_percent=quote.discount_percent,
         discount_percent=quote.discount_percent,
         discount_cents=quote.discount_cents,
         total_price_cents=quote.total_price_cents,

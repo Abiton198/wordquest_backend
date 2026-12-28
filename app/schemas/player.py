@@ -18,7 +18,9 @@ token, so the frontend must display the combined puzzle equivalent.
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class GuestRegistrationRead(BaseModel):
@@ -118,34 +120,51 @@ class WalletRead(BaseModel):
 
 
 class TokenQuoteRequest(BaseModel):
-    """Requested token quantity for a checkout price estimate.
+    """Request a purchase quote using tokens or a spending budget.
 
-    The upper limit protects the pricing endpoint against unreasonable
-    requests. Actual pricing and discount rules remain server-controlled.
+    Exactly one of tokens or amount_cents must be supplied.
+    The backend calculates all prices and applicable bonus tokens.
     """
 
-    tokens: int = Field(ge=1, le=10000)
+    tokens: int | None = Field(
+        default=None,
+        ge=1,
+        le=10000,
+        description="Number of paid tokens requested.",
+    )
+
+    amount_cents: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum spending budget in cents (ZAR).",
+    )
+
+    @model_validator(mode="after")
+    def validate_purchase_choice(self) -> Self:
+        """Require exactly one purchase calculation method."""
+        if (self.tokens is None) == (self.amount_cents is None):
+            raise ValueError(
+                "Provide either tokens or amount_cents, but not both."
+            )
+        return self
+
 
 class TokenQuoteRead(BaseModel):
-    """Complete purchase quote returned before checkout.
+    """Complete purchase quote, including paid and bonus tokens.
 
-    All monetary values are expressed in the smallest currency unit.
-    For ZAR, these values are cents.
-
-    price_per_token_cents:
-        Effective price per token after any applicable discount.
-
-    price_per_puzzle_cents:
-        Effective price per puzzle start after any applicable discount.
-
-    The quote does not process payment or credit a wallet.
+    All monetary values are expressed in cents for ZAR.
+    discount_percent is retained for backwards compatibility;
+    bonus_percent is the preferred field for new frontend code.
     """
 
     tokens: int
+    bonus_tokens: int
+    total_tokens: int
     puzzles: int
     currency: str
 
     base_price_cents: int
+    bonus_percent: int
     discount_percent: int
     discount_cents: int
 

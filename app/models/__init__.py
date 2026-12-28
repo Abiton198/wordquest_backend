@@ -6,6 +6,7 @@ application tables when Alembic loads Base.metadata.
 
 from app.models.content import Category, Subcategory, Word, WordCategory
 from app.models.puzzle import Puzzle, PuzzleWord
+from app.models.purchase import TokenPurchase
 from app.models.player import (
     AccessCode,
     AccessCodeAttempt,
@@ -32,4 +33,5 @@ __all__ = [
     "AccessCode",
     "AccessCodeAttempt",
     "DeviceAccessGrant",
+    "TokenPurchase",
 ]

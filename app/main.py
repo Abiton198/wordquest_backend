@@ -17,7 +17,7 @@ from app.db.base import Base
 from app.db.session import engine
 from app import models  # noqa: F401 - register all SQLAlchemy models
 
-from app.routers import categories, puzzles, players, wallet, access_codes
+from app.routers import categories, puzzles, players, wallet, access_codes, payments
 
 
 @asynccontextmanager
@@ -75,6 +75,12 @@ app.include_router(
 
 app.include_router(
     wallet.router,
+    prefix=settings.api_v1_prefix,
+)
+
+# PayFast checkout, purchase status and verified payment notifications.
+app.include_router(
+    payments.router,
     prefix=settings.api_v1_prefix,
 )
 

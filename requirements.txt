@@ -8,6 +8,3 @@ python-multipart>=0.0.9
 pytest>=8.0,<9.0
 httpx>=0.27,<1.0
 firebase-admin>=6.0,<8.0
-
-
-# NEXT -Stage 2 — Player identity and wallet API

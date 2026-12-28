@@ -1,15 +1,13 @@
+"""WordQuest token pricing and bonus-token calculations.
 
-"""Configurable WordQuest token pricing and checkout calculations.
+Commercial model:
+    - One paid token costs the configured base price.
+    - Bulk discount tiers are now BONUS TOKEN percentages.
+    - Bonus tokens are rounded DOWN to whole tokens.
+    - The customer always pays the full base price.
+    - One credited token grants the configured number of puzzle plays.
 
-All monetary values use the smallest currency unit:
-for ZAR, this means cents.
-
-One token grants settings.puzzles_per_token puzzle starts.
-The configured price, minimum purchase and bulk discounts can be
-changed through environment variables without changing this service.
-
-This module calculates quotes only. It does not process payments or
-credit a player's wallet.
+All monetary calculations use integer cents.
 """
 
 import json
@@ -22,31 +20,40 @@ from app.core.config import settings
 class TokenPriceQuote:
     """Immutable calculation result for a token purchase."""
 
+    # Tokens purchased with the customer's money.
     tokens: int
+
+    # Additional free tokens awarded as a package bonus.
+    bonus_tokens: int
+
+    # Total tokens the wallet will receive after verified payment.
+    total_tokens: int
+
+    # Total puzzle starts represented by all credited tokens.
     puzzles: int
+
     currency: str
 
-    # Total before and after bulk discount.
+    # Full amount before payment. No monetary discount is deducted.
     base_price_cents: int
+
+    # Retained for compatibility with older frontend quote displays.
+    # This percentage now represents the bonus-token percentage.
     discount_percent: int
+
+    # Retained for compatibility. Monetary discounts are no longer used.
     discount_cents: int
+
     total_price_cents: int
     savings_cents: int
 
-    # Unit prices displayed to the customer.
+    # Effective costs are based on the full amount paid.
     price_per_token_cents: int
     price_per_puzzle_cents: int
 
 
 def get_discount_tiers() -> list[dict]:
-    """Read and validate the configured token discount tiers.
-
-    Returns:
-        Discount tiers sorted by minimum token quantity.
-
-    Raises:
-        ValueError: If the configuration is malformed or invalid.
-    """
+    """Load and validate the configured bonus-token percentage tiers."""
     try:
         tiers = json.loads(settings.token_discount_tiers)
     except json.JSONDecodeError as exc:
@@ -55,72 +62,83 @@ def get_discount_tiers() -> list[dict]:
         ) from exc
 
     if not isinstance(tiers, list) or not tiers:
-        raise ValueError("At least one token discount tier is required")
+        raise ValueError("At least one bonus tier is required")
 
     validated = []
 
     for tier in tiers:
         try:
             minimum = int(tier["minimum_tokens"])
-            discount = int(tier["discount_percent"])
+            bonus = int(tier["discount_percent"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(
-                "Each discount tier must contain valid minimum_tokens "
+                "Each bonus tier must contain valid minimum_tokens "
                 "and discount_percent values"
             ) from exc
 
         if minimum < 1:
             raise ValueError("Minimum token quantity must be at least 1")
 
-        if not 0 <= discount <= 100:
-            raise ValueError("Discount must be between 0 and 100 percent")
+        if not 0 <= bonus <= 100:
+            raise ValueError("Bonus percentage must be between 0 and 100")
 
         validated.append(
             {
                 "minimum_tokens": minimum,
-                "discount_percent": discount,
+                "discount_percent": bonus,
             }
         )
 
     validated.sort(key=lambda item: item["minimum_tokens"])
 
     if validated[0]["minimum_tokens"] != 1:
-        raise ValueError("The first discount tier must start at 1 token")
+        raise ValueError("The first bonus tier must start at 1 token")
 
-    # Reject duplicate thresholds because their meaning would be unclear.
-    thresholds = [item["minimum_tokens"] for item in validated]
+    thresholds = [tier["minimum_tokens"] for tier in validated]
+
     if len(thresholds) != len(set(thresholds)):
-        raise ValueError("Discount tier token thresholds must be unique")
+        raise ValueError("Bonus tier thresholds must be unique")
 
-    # Larger packages must not receive a smaller discount.
-    previous_discount = -1
+    previous_bonus = -1
 
     for tier in validated:
-        if tier["discount_percent"] < previous_discount:
+        if tier["discount_percent"] < previous_bonus:
             raise ValueError(
-                "Discount percentages must not decrease as package size grows"
+                "Bonus percentages must not decrease as package size grows"
             )
 
-        previous_discount = tier["discount_percent"]
+        previous_bonus = tier["discount_percent"]
 
     return validated
 
 
+def get_bonus_percent(token_quantity: int) -> int:
+    """Return the applicable bonus percentage for a paid token quantity."""
+    bonus_percent = 0
+
+    for tier in get_discount_tiers():
+        if token_quantity >= tier["minimum_tokens"]:
+            bonus_percent = tier["discount_percent"]
+        else:
+            break
+
+    return bonus_percent
+
+
 def calculate_token_quote(token_quantity: int) -> TokenPriceQuote:
-    """Calculate a complete purchase quote for a requested token quantity.
+    """Calculate the full-price package and its additional bonus tokens.
 
-    Args:
-        token_quantity:
-            Number of tokens requested by the customer.
+    The configured percentage is applied to paid tokens, not the final
+    token total. Fractional bonus tokens are discarded.
 
-    Returns:
-        TokenPriceQuote with token count, puzzle count, total amount,
-        discount and effective unit prices.
-
-    Raises:
-        ValueError:
-            If the quantity, configured price or minimum purchase is invalid.
+    Example:
+        201 paid tokens at a 10% bonus rate:
+        201 * 10 // 100 = 20 bonus tokens.
+        The wallet receives 221 tokens after verified payment.
     """
+    if isinstance(token_quantity, bool) or not isinstance(token_quantity, int):
+        raise ValueError("Token quantity must be a whole number")
+
     if token_quantity < 1:
         raise ValueError("You must purchase at least one token")
 
@@ -139,56 +157,84 @@ def calculate_token_quote(token_quantity: int) -> TokenPriceQuote:
     if not settings.token_currency:
         raise ValueError("TOKEN_CURRENCY must be configured")
 
-    # Calculate the undiscounted amount first. The minimum purchase
-    # will be checked against the final discounted amount below.
+    # The full base price is payable. No money discount is subtracted.
     base_price = token_quantity * settings.token_base_price_cents
 
-    tiers = get_discount_tiers()
-
-    discount_percent = 0
-
-    for tier in tiers:
-        if token_quantity >= tier["minimum_tokens"]:
-            discount_percent = tier["discount_percent"]
-        else:
-            break
-
-    # Integer arithmetic avoids floating-point currency errors.
-    discount_cents = (
-        base_price * discount_percent + 50
-    ) // 100
-
-    final_price = base_price - discount_cents
-
-    # Enforce the minimum against the actual amount payable after discounts.
-    # A quote below the configured minimum must never reach checkout.
-    if final_price < settings.min_purchase_cents:
+    # Enforce the minimum against the actual full amount payable.
+    if base_price < settings.min_purchase_cents:
         raise ValueError(
             "The minimum purchase amount is "
             f"{settings.min_purchase_cents / 100:.2f} "
             f"{settings.token_currency}"
         )
 
-    puzzle_quantity = token_quantity * settings.puzzles_per_token
+    bonus_percent = get_bonus_percent(token_quantity)
 
-    # Effective unit costs are rounded to the nearest cent.
-    price_per_token = (
-        final_price + token_quantity // 2
-    ) // token_quantity
+    # Round DOWN so the customer receives only whole bonus tokens.
+    bonus_tokens = token_quantity * bonus_percent // 100
 
-    price_per_puzzle = (
-        final_price + puzzle_quantity // 2
-    ) // puzzle_quantity
+    total_tokens = token_quantity + bonus_tokens
+    puzzle_quantity = total_tokens * settings.puzzles_per_token
+
+    # The customer pays the full base price.
+    total_price = base_price
 
     return TokenPriceQuote(
         tokens=token_quantity,
+        bonus_tokens=bonus_tokens,
+        total_tokens=total_tokens,
         puzzles=puzzle_quantity,
         currency=settings.token_currency,
         base_price_cents=base_price,
-        discount_percent=discount_percent,
-        discount_cents=discount_cents,
-        total_price_cents=final_price,
-        savings_cents=discount_cents,
-        price_per_token_cents=price_per_token,
-        price_per_puzzle_cents=price_per_puzzle,
+        discount_percent=bonus_percent,
+        discount_cents=0,
+        total_price_cents=total_price,
+        savings_cents=0,
+        price_per_token_cents=(
+            total_price + total_tokens // 2
+        ) // total_tokens,
+        price_per_puzzle_cents=(
+            total_price + puzzle_quantity // 2
+        ) // puzzle_quantity,
     )
+
+
+def calculate_token_quote_for_budget(
+    amount_cents: int,
+) -> TokenPriceQuote:
+    """Calculate the largest eligible package within a spending budget.
+
+    The customer's entered amount is a maximum spending budget.
+    The backend calculates the whole paid-token quantity and then applies
+    the appropriate bonus tier.
+
+    The actual checkout amount is the calculated package price.
+    """
+    if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
+        raise ValueError("The spending amount must be a whole number of cents")
+
+    if amount_cents < settings.min_purchase_cents:
+        raise ValueError(
+            "The minimum purchase amount is "
+            f"{settings.min_purchase_cents / 100:.2f} "
+            f"{settings.token_currency}"
+        )
+
+    if settings.token_base_price_cents < 1:
+        raise ValueError("Token base price must be greater than zero")
+
+    # Calculate the maximum whole paid-token quantity affordable.
+    quantity = min(
+        amount_cents // settings.token_base_price_cents,
+        10000,
+    )
+
+    if quantity < 1:
+        raise ValueError("Your budget cannot purchase a token")
+
+    quote = calculate_token_quote(quantity)
+
+    if quote.total_price_cents > amount_cents:
+        raise ValueError("Calculated package exceeds the spending budget")
+
+    return quote

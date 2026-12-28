@@ -82,6 +82,33 @@ class Settings(BaseSettings):
     access_code_pepper: str | None = None
 
     # ---------------------------------------------------------
+    # PayFast payment configuration
+    # ---------------------------------------------------------
+
+    # PayFast merchant credentials are private and must be supplied
+    # through environment variables or a secure production secret store.
+    payfast_merchant_id: str | None = None
+    payfast_merchant_key: str | None = None
+    payfast_passphrase: str | None = None
+
+    # Always begin with sandbox mode. Set to false only when the
+    # production PayFast account and live credentials are ready.
+    payfast_sandbox: bool = True
+
+    # Customer-facing destinations after checkout.
+    # These are navigation destinations, NOT proof of payment.
+    payfast_return_url: str = (
+        "https://wordquest2.netlify.app/payment/success"
+    )
+    payfast_cancel_url: str = (
+        "https://wordquest2.netlify.app/payment/cancelled"
+    )
+
+    # PayFast sends its server notification to this backend endpoint.
+    # We will implement this endpoint in the payment router.
+    payfast_notify_url: str | None = None
+
+    # ---------------------------------------------------------
     # Pydantic settings configuration
     # ---------------------------------------------------------
 
