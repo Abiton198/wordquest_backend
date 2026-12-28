@@ -85,26 +85,67 @@ def verify_firebase_id_token(id_token: str) -> dict:
             detail="Firebase authentication service is unavailable",
         ) from exc
 
-    # Stage 2: Verify token signature, audience, expiry and revocation.
     try:
         claims = auth.verify_id_token(
             id_token,
             app=app,
-            check_revoked=True,
+            check_revoked=False,
         )
-
     except Exception as exc:
         logger.error(
-            "Firebase ID token verification failed: "
-            "exception_type=%s error_code=%s",
+            "Firebase ID token signature verification failed: "
+            "exception_type=%s error_code=%s cause_type=%s",
             type(exc).__name__,
             getattr(exc, "code", "not_available"),
+            type(exc.__cause__).__name__ if exc.__cause__ else "none",
         )
-
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
         ) from exc
+
+    # Stage 2b: Check revocation / disabled status (diagnostic isolation).
+    try:
+        auth.verify_id_token(
+            id_token,
+            app=app,
+            check_revoked=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Firebase revocation check failed after valid JWT: "
+            "exception_type=%s error_code=%s http_status=%s",
+            type(exc).__name__,
+            getattr(exc, "code", "not_available"),
+            getattr(getattr(exc, "http_response", None), "status_code", "not_available"),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+        ) from exc
+
+    # Stage 2: Verify token signature, audience, expiry and revocation.
+    # try:
+    #     claims = auth.verify_id_token(
+    #         id_token,
+    #         app=app,
+    #         check_revoked=True,
+    #     )
+    #
+    # except Exception as exc:
+    #     logger.error(
+    #         "Firebase ID token verification failed: "
+    #         "exception_type=%s error_code=%s",
+    #         type(exc).__name__,
+    #         getattr(exc, "code", "not_available"),
+    #     )
+    #
+    #     raise HTTPException(
+    #         status_code=status.HTTP_401_UNAUTHORIZED,
+    #         detail="Invalid or expired authentication token",
+    #     ) from exc
+
+        # Stage 2a: Verify token signature, audience, expiry (no user lookup).
 
     # Stage 3: Confirm the verified token contains a Firebase UID.
     if not claims.get("uid"):
