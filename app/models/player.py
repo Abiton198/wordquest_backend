@@ -665,3 +665,90 @@ class AccessCodeAttempt(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+
+class PuzzleProgress(Base):
+    """Saved progress for one puzzle that a player has started.
+
+    Each progress record belongs to exactly one PuzzlePlay. The PuzzlePlay
+    remains the source of truth for whether the puzzle was charged.
+
+    found_word_ids stores the IDs of PuzzleWord records already discovered.
+    Keeping answer IDs (rather than only word text) preserves the exact
+    answer positions in the original puzzle grid.
+
+    completed_at remains NULL while the puzzle is unfinished. It is set
+    only after every answer has been found.
+    """
+
+    __tablename__ = "puzzle_progress"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "puzzle_play_id",
+            name="uq_puzzle_progress_puzzle_play",
+        ),
+        CheckConstraint(
+            "words_found >= 0",
+            name="ck_puzzle_progress_words_found_nonnegative",
+        ),
+        CheckConstraint(
+            "total_words > 0",
+            name="ck_puzzle_progress_total_words_positive",
+        ),
+        CheckConstraint(
+            "words_found <= total_words",
+            name="ck_puzzle_progress_words_found_lte_total",
+        ),
+        Index(
+            "ix_puzzle_progress_completed_updated",
+            "completed_at",
+            "updated_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=new_id,
+    )
+
+    puzzle_play_id: Mapped[str] = mapped_column(
+        ForeignKey("puzzle_plays.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # JSON stores the IDs of the exact answer records already found.
+    found_word_ids: Mapped[list] = mapped_column(
+        JSON,
+        default=list,
+        nullable=False,
+    )
+
+    words_found: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    total_words: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

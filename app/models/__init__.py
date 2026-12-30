@@ -14,6 +14,7 @@ from app.models.player import (
     PlayerAccount,
     PlayerDevice,
     PuzzlePlay,
+    PuzzleProgress,
     TokenTransaction,
     TokenWallet,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "TokenWallet",
     "TokenTransaction",
     "PuzzlePlay",
+    "PuzzleProgress",
     "AccessCode",
     "AccessCodeAttempt",
     "DeviceAccessGrant",

@@ -35,3 +35,25 @@ class SelectionResponse(BaseModel):
     message: str
     words_found: int
     total_words: int
+
+
+class FoundPuzzleWordRead(BaseModel):
+    """Public details for a word that the player has already found."""
+
+    id: str
+    word: str
+    start_row: int
+    start_col: int
+    end_row: int
+    end_col: int
+    direction: str
+
+
+class PuzzleProgressRead(BaseModel):
+    """Saved puzzle and progress returned when a player resumes."""
+
+    puzzle: PuzzleRead
+    found_words: list[FoundPuzzleWordRead]
+    words_found: int
+    total_words: int
+    completed: bool

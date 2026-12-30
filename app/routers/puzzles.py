@@ -18,6 +18,7 @@ The internal _create_puzzle() function therefore uses flush(), never commit().
 import hashlib
 import json
 import random
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import or_, select
@@ -34,6 +35,7 @@ from app.models.player import (
     PlayerAccount,
     PlayerDevice,
     PuzzlePlay,
+    PuzzleProgress,
     TokenTransaction,
     TokenWallet,
 )
@@ -41,6 +43,8 @@ from app.services.access_codes import as_utc, code_is_usable
 from app.schemas.puzzle import (
     GeneratePuzzleRequest,
     PuzzleRead,
+    PuzzleProgressRead,
+    FoundPuzzleWordRead,
     SelectionRequest,
     SelectionResponse,
 )
@@ -414,6 +418,31 @@ def _metered_create(
 
             return _public_puzzle(existing_puzzle)
 
+        # Option A: a device must finish its unfinished puzzle before
+        # starting another. This check happens before any free-play,
+        # token or access-code deduction.
+        unfinished_progress = db.scalar(
+            select(PuzzleProgress)
+            .join(
+                PuzzlePlay,
+                PuzzleProgress.puzzle_play_id == PuzzlePlay.id,
+            )
+            .where(
+                PuzzlePlay.device_id == device.id,
+                PuzzleProgress.completed_at.is_(None),
+            )
+            .with_for_update()
+        )
+
+        if unfinished_progress is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "You already have an unfinished puzzle. "
+                    "Resume and complete it before starting another."
+                ),
+            )
+
         free_limit = settings.free_puzzle_plays
         remaining_free = max(
             free_limit - device.free_plays_used,
@@ -639,17 +668,30 @@ def _metered_create(
                     ),
                 }
 
+        # Create the play history first so its ID can own the progress
+        # record. Both records are committed with the puzzle and payment.
+        play = PuzzlePlay(
+            puzzle_id=puzzle.id,
+            player_id=player.id if player else device.player_id,
+            device_id=device.id,
+            access_type=access_type,
+            access_code_id=(
+                access_code.id if access_code is not None else None
+            ),
+            idempotency_key=idempotency_key,
+            request_hash=request_fingerprint,
+        )
+        db.add(play)
+        db.flush()
+
+        # A new puzzle starts with zero discovered words. Its progress
+        # record is linked to the already-metered play, not a new charge.
         db.add(
-            PuzzlePlay(
-                puzzle_id=puzzle.id,
-                player_id=player.id if player else device.player_id,
-                device_id=device.id,
-                access_type=access_type,
-                access_code_id=(
-                    access_code.id if access_code is not None else None
-                ),
-                idempotency_key=idempotency_key,
-                request_hash=request_fingerprint,
+            PuzzleProgress(
+                puzzle_play_id=play.id,
+                found_word_ids=[],
+                words_found=0,
+                total_words=len(puzzle.words),
             )
         )
 
@@ -822,12 +864,125 @@ def create_prepared_puzzle(
     )
 
 
-@router.get("/{puzzle_id}", response_model=PuzzleRead)
-def get_puzzle(
-    puzzle_id: str,
+def _progress_response(
+    puzzle: Puzzle,
+    progress: PuzzleProgress,
+) -> PuzzleProgressRead:
+    """Build a resume response without revealing undiscovered word positions.
+
+    The full word list remains available for gameplay, but coordinates are
+    returned only for answer records whose IDs are saved as found.
+    """
+    found_ids = {str(value) for value in (progress.found_word_ids or [])}
+
+    found_words = [
+        FoundPuzzleWordRead(
+            id=item.id,
+            word=item.answer_text,
+            start_row=item.start_row,
+            start_col=item.start_col,
+            end_row=item.end_row,
+            end_col=item.end_col,
+            direction=item.direction,
+        )
+        for item in puzzle.words
+        if str(item.id) in found_ids
+    ]
+
+    return PuzzleProgressRead(
+        puzzle=_public_puzzle(puzzle),
+        found_words=found_words,
+        words_found=len(found_ids),
+        total_words=progress.total_words,
+        completed=progress.completed_at is not None,
+    )
+
+
+@router.get(
+    "/progress/active",
+    response_model=PuzzleProgressRead | None,
+)
+def get_active_puzzle_progress(
+    device: PlayerDevice = Depends(get_device),
     db: Session = Depends(get_db),
 ):
-    """Retrieve a published puzzle and eagerly load its answer records."""
+    """Return this device's unfinished puzzle, or None if there isn't one.
+
+    This endpoint never creates a puzzle or deducts a free play, token,
+    wallet credit or access-code credit.
+    """
+    progress = db.scalar(
+        select(PuzzleProgress)
+        .join(
+            PuzzlePlay,
+            PuzzleProgress.puzzle_play_id == PuzzlePlay.id,
+        )
+        .where(
+            PuzzlePlay.device_id == device.id,
+            PuzzleProgress.completed_at.is_(None),
+        )
+        .order_by(PuzzleProgress.created_at.desc())
+    )
+
+    if progress is None:
+        return None
+
+    play = db.get(PuzzlePlay, progress.puzzle_play_id)
+
+    if play is None or str(play.device_id) != str(device.id):
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    puzzle = db.scalar(
+        select(Puzzle)
+        .options(selectinload(Puzzle.words))
+        .where(
+            Puzzle.id == play.puzzle_id,
+            Puzzle.published.is_(True),
+        )
+    )
+
+    if puzzle is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    return _progress_response(puzzle, progress)
+
+
+@router.get(
+    "/{puzzle_id}/progress",
+    response_model=PuzzleProgressRead,
+)
+def get_puzzle_progress(
+    puzzle_id: str,
+    device: PlayerDevice = Depends(get_device),
+    db: Session = Depends(get_db),
+):
+    """Return saved progress for a puzzle owned by this device.
+
+    This is a read-only resume operation. It never creates a new play
+    or deducts free plays, tokens, wallet credits or access-code credits.
+    """
+    play = db.scalar(
+        select(PuzzlePlay).where(
+            PuzzlePlay.puzzle_id == puzzle_id,
+            PuzzlePlay.device_id == device.id,
+        )
+    )
+
+    if play is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    progress = db.scalar(
+        select(PuzzleProgress).where(
+            PuzzleProgress.puzzle_play_id == play.id,
+        )
+    )
+
+    if progress is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Saved progress was not found for this puzzle.",
+        )
+
     puzzle = db.scalar(
         select(Puzzle)
         .options(selectinload(Puzzle.words))
@@ -837,11 +992,40 @@ def get_puzzle(
         )
     )
 
-    if not puzzle:
-        raise HTTPException(
-            status_code=404,
-            detail="Puzzle not found.",
+    if puzzle is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    return _progress_response(puzzle, progress)
+
+
+@router.get("/{puzzle_id}", response_model=PuzzleRead)
+def get_puzzle(
+    puzzle_id: str,
+    device: PlayerDevice = Depends(get_device),
+    db: Session = Depends(get_db),
+):
+    """Retrieve a puzzle only when it belongs to the requesting device."""
+    play = db.scalar(
+        select(PuzzlePlay).where(
+            PuzzlePlay.puzzle_id == puzzle_id,
+            PuzzlePlay.device_id == device.id,
         )
+    )
+
+    if play is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    puzzle = db.scalar(
+        select(Puzzle)
+        .options(selectinload(Puzzle.words))
+        .where(
+            Puzzle.id == puzzle_id,
+            Puzzle.published.is_(True),
+        )
+    )
+
+    if puzzle is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
 
     return _public_puzzle(puzzle)
 
@@ -853,21 +1037,37 @@ def get_puzzle(
 def validate_word_selection(
     puzzle_id: str,
     payload: SelectionRequest,
+    device: PlayerDevice = Depends(get_device),
     db: Session = Depends(get_db),
 ):
-    """Validate selected grid coordinates against stored answer paths.
+    """Validate a selection and persist each correctly discovered word.
 
-    This endpoint does not deduct tokens. A player pays when a new puzzle is
-    successfully started, not when individual words are selected or checked.
-
-    Args:
-        puzzle_id: ID of the published puzzle.
-        payload: Starting and ending grid coordinates.
-        db: Active SQLAlchemy session.
-
-    Returns:
-        Selection correctness, matched word and puzzle word-count information.
+    A puzzle must belong to the requesting device. The progress row is
+    locked during updates so concurrent selections cannot count the same
+    answer twice. This endpoint never deducts another play or token.
     """
+    play = db.scalar(
+        select(PuzzlePlay).where(
+            PuzzlePlay.puzzle_id == puzzle_id,
+            PuzzlePlay.device_id == device.id,
+        )
+    )
+
+    if play is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    progress = db.scalar(
+        select(PuzzleProgress)
+        .where(PuzzleProgress.puzzle_play_id == play.id)
+        .with_for_update()
+    )
+
+    if progress is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Saved progress is not available for this puzzle.",
+        )
+
     puzzle = db.scalar(
         select(Puzzle)
         .options(selectinload(Puzzle.words))
@@ -877,10 +1077,20 @@ def validate_word_selection(
         )
     )
 
-    if not puzzle:
-        raise HTTPException(
-            status_code=404,
-            detail="Puzzle not found.",
+    if puzzle is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found.")
+
+    total_words = progress.total_words
+    found_ids = {str(value) for value in (progress.found_word_ids or [])}
+
+    if progress.completed_at is not None:
+        return SelectionResponse(
+            correct=False,
+            word=None,
+            status="completed",
+            message="This puzzle has already been completed.",
+            words_found=len(found_ids),
+            total_words=total_words,
         )
 
     for coordinate in (
@@ -895,29 +1105,65 @@ def validate_word_selection(
                 detail="Selection coordinate is outside the puzzle grid.",
             )
 
-    answers = [
-        PlacedWord(
-            word=item.answer_text,
-            start_row=item.start_row,
-            start_col=item.start_col,
-            end_row=item.end_row,
-            end_col=item.end_col,
-            direction=item.direction,
-        )
-        for item in puzzle.words
-    ]
-
-    result = validate_selection(
+    selected_endpoints = {
         (payload.start_row, payload.start_col),
         (payload.end_row, payload.end_col),
-        answers,
+    }
+
+    matched_word = next(
+        (
+            item
+            for item in puzzle.words
+            if {
+                (item.start_row, item.start_col),
+                (item.end_row, item.end_col),
+            } == selected_endpoints
+        ),
+        None,
     )
 
+    if matched_word is None:
+        return SelectionResponse(
+            correct=False,
+            word=None,
+            status="incorrect",
+            message="That selection is not a hidden word.",
+            words_found=len(found_ids),
+            total_words=total_words,
+        )
+
+    if str(matched_word.id) in found_ids:
+        return SelectionResponse(
+            correct=False,
+            word=matched_word.answer_text,
+            status="already_found",
+            message="This word has already been found.",
+            words_found=len(found_ids),
+            total_words=total_words,
+        )
+
+    # Save the answer record ID, not just its text. This preserves the
+    # exact location of the discovered word in the original grid.
+    found_ids.add(str(matched_word.id))
+    progress.found_word_ids = sorted(found_ids)
+    progress.words_found = len(found_ids)
+    progress.updated_at = datetime.now(timezone.utc)
+
+    if progress.words_found >= progress.total_words:
+        progress.completed_at = datetime.now(timezone.utc)
+        response_status = "completed"
+        response_message = "Excellent! You found every word. Puzzle completed!"
+    else:
+        response_status = "found"
+        response_message = "Correct word! Your progress has been saved."
+
+    db.commit()
+
     return SelectionResponse(
-        correct=result.correct,
-        word=result.word,
-        status=result.status,
-        message=result.message,
-        words_found=0,
-        total_words=len(answers),
+        correct=True,
+        word=matched_word.answer_text,
+        status=response_status,
+        message=response_message,
+        words_found=progress.words_found,
+        total_words=progress.total_words,
     )
