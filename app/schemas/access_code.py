@@ -77,3 +77,63 @@ class AccessCodeActionRead(BaseModel):
     success: bool
     message: str
     refunded_credits: int = 0
+
+class VoucherCreateRequest(BaseModel):
+    """Create a single-use voucher transferring whole tokens on redemption.
+
+    Creating a voucher does not reserve or deduct tokens. The owner's wallet
+    is debited only when another registered account successfully redeems it.
+    """
+
+    tokens: int = Field(ge=1, le=100000)
+    label: str | None = Field(default=None, max_length=80)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_expiration(self):
+        if self.expires_at is not None and self.expires_at.tzinfo is None:
+            raise ValueError("Expiration timestamps must include a timezone.")
+        return self
+
+
+class VoucherCreatedRead(BaseModel):
+    """Creation response; plaintext code is returned only once."""
+
+    id: str
+    mode: Literal["token_voucher"]
+    label: str | None
+    voucher_tokens: int
+    is_active: bool
+    expires_at: datetime | None
+    created_at: datetime
+    code: str
+
+
+class VoucherRead(BaseModel):
+    """Owner-facing voucher status without exposing account identifiers."""
+
+    id: str
+    label: str | None
+    voucher_tokens: int
+    is_active: bool
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+    redeemed_at: datetime | None
+    redeemed_by_display_name: str | None
+    status: Literal["active", "redeemed", "revoked", "expired"]
+
+
+class VoucherRedeemRequest(BaseModel):
+    """Six-digit voucher code submitted by a signed-in account."""
+
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class VoucherRedeemRead(BaseModel):
+    """Result of a successful whole-token transfer."""
+
+    success: bool
+    message: str
+    tokens_transferred: int
+    owner_display_name: str | None = None

@@ -75,8 +75,9 @@ def test_checkout_signature_preserves_field_order():
     )
 
 
-def test_itn_signature_includes_blank_fields():
+def test_itn_signature_includes_blank_fields(monkeypatch):
     """ITN signing should retain submitted fields with blank values."""
+    monkeypatch.setattr(payfast.settings, "payfast_passphrase", None)
     pairs = [
         ("merchant_id", "10000100"),
         ("email_address", ""),
@@ -88,8 +89,9 @@ def test_itn_signature_includes_blank_fields():
     assert payfast.verify_itn_signature(pairs, expected)
 
 
-def test_itn_signature_stops_at_signature_field():
+def test_itn_signature_stops_at_signature_field(monkeypatch):
     """Fields after the signature field are not included in ITN signing."""
+    monkeypatch.setattr(payfast.settings, "payfast_passphrase", None)
     supplied_pairs = [
         ("merchant_id", "10000100"),
         ("amount_gross", "20.00"),

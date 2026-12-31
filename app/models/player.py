@@ -423,24 +423,38 @@ class AccessCode(Base):
     __table_args__ = (
         UniqueConstraint("code_hash", name="uq_access_codes_code_hash"),
         CheckConstraint(
-            "mode IN ('prepaid', 'shared_wallet')",
+            "mode IN ('prepaid', 'shared_wallet', 'token_voucher')",
             name="ck_access_codes_mode",
         ),
         CheckConstraint(
             "("
             "mode = 'shared_wallet' AND allocated_credits = 0 "
-            "AND remaining_credits = 0"
+            "AND remaining_credits = 0 AND voucher_tokens = 0"
             ") OR ("
             "mode = 'prepaid' AND allocated_credits >= 0 "
             "AND remaining_credits >= 0 AND used_credits >= 0 "
-            "AND allocated_credits = remaining_credits + used_credits"
+            "AND allocated_credits = remaining_credits + used_credits "
+            "AND voucher_tokens = 0"
+            ") OR ("
+            "mode = 'token_voucher' AND allocated_credits = 0 "
+            "AND remaining_credits = 0 AND used_credits = 0 "
+            "AND voucher_tokens > 0"
             ")",
             name="ck_access_codes_credit_accounting",
         ),
         CheckConstraint(
             "allocated_credits >= 0 AND remaining_credits >= 0 "
-            "AND used_credits >= 0",
+            "AND used_credits >= 0 AND voucher_tokens >= 0",
             name="ck_access_codes_credits_nonnegative",
+        ),
+        CheckConstraint(
+            "("
+            "redeemed_by_player_id IS NULL AND redeemed_at IS NULL"
+            ") OR ("
+            "redeemed_by_player_id IS NOT NULL AND redeemed_at IS NOT NULL "
+            "AND is_active = false"
+            ")",
+            name="ck_access_codes_voucher_redemption_state",
         ),
         Index(
             "ix_access_codes_owner_created",
@@ -499,7 +513,16 @@ class AccessCode(Base):
     )
 
     # Counts successful puzzle starts made through this code.
+    # Token vouchers keep this at zero; they transfer whole wallet tokens.
     used_credits: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+
+    # Whole tokens represented by a single-use token voucher.
+    # This is separate from puzzle-credit allocations used by prepaid codes.
+    voucher_tokens: Mapped[int] = mapped_column(
         Integer,
         default=0,
         nullable=False,
@@ -519,6 +542,18 @@ class AccessCode(Base):
     )
 
     revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # A redeemed voucher is permanently associated with the receiving account.
+    # RESTRICT in the database preserves this audit relationship.
+    redeemed_by_player_id: Mapped[str | None] = mapped_column(
+        ForeignKey("player_accounts.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+
+    redeemed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )

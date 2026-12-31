@@ -32,6 +32,11 @@ from app.schemas.access_code import (
     AccessCodeCreateRequest,
     AccessCodeCreatedRead,
     AccessCodeRead,
+    VoucherCreateRequest,
+    VoucherCreatedRead,
+    VoucherRead,
+    VoucherRedeemRequest,
+    VoucherRedeemRead,
 )
 
 from app.services.player_auth import get_current_player, get_device
@@ -42,6 +47,7 @@ from app.services.access_codes import (
     generate_access_code,
     get_access_code_by_value,
     get_attempt_record,
+    get_player_attempt_record,
     hash_access_code,
     is_attempt_locked,
     record_failed_attempt,
@@ -55,11 +61,18 @@ router = APIRouter(
 )
 
 
-def _get_or_create_locked_wallet(
+def _get_locked_wallet(
     db: Session,
     player: PlayerAccount,
 ) -> TokenWallet:
-    """Retrieve and lock a wallet, creating an empty wallet if necessary."""
+    """Retrieve and lock an existing wallet for a voucher transfer.
+
+    Wallet creation is deliberately excluded from this transfer operation.
+    Account linking normally creates wallets. If a legacy account has no
+    wallet, the account must initialise it through the normal wallet flow
+    before a voucher can be redeemed. This avoids racing to create a unique
+    wallet row while transferring tokens.
+    """
     wallet = db.scalar(
         select(TokenWallet)
         .where(TokenWallet.player_id == player.id)
@@ -67,13 +80,13 @@ def _get_or_create_locked_wallet(
     )
 
     if wallet is None:
-        wallet = TokenWallet(
-            player_id=player.id,
-            balance=0,
-            puzzle_credits_remaining=0,
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "A wallet for one of these accounts has not been "
+                "initialised. Please refresh the wallet and try again."
+            ),
         )
-        db.add(wallet)
-        db.flush()
 
     return wallet
 
@@ -188,7 +201,7 @@ def create_access_code(
         wallet = None
 
         if payload.mode == "prepaid":
-            wallet = _get_or_create_locked_wallet(db, player)
+            wallet = _get_locked_wallet(db, player)
             available = _wallet_credits(wallet)
 
             if available < allocated:
@@ -263,6 +276,320 @@ def list_access_codes(
 
 
 @router.post(
+    "/vouchers",
+    response_model=VoucherCreatedRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_token_voucher(
+    payload: VoucherCreateRequest,
+    player: PlayerAccount = Depends(get_current_player),
+    db: Session = Depends(get_db),
+):
+    """Create a single-use whole-token voucher without reserving wallet funds.
+
+    The owner's wallet is deliberately not changed here. It is debited only
+    when a different registered account successfully redeems the voucher.
+    """
+    try:
+        plaintext, digest = _new_unique_code(db)
+
+        voucher = AccessCode(
+            owner_player_id=player.id,
+            code_hash=digest,
+            mode="token_voucher",
+            label=payload.label,
+            allocated_credits=0,
+            remaining_credits=0,
+            used_credits=0,
+            voucher_tokens=payload.tokens,
+            is_active=True,
+            expires_at=payload.expires_at,
+        )
+        db.add(voucher)
+        db.commit()
+        db.refresh(voucher)
+
+        return VoucherCreatedRead(
+            id=voucher.id,
+            mode="token_voucher",
+            label=voucher.label,
+            voucher_tokens=voucher.voucher_tokens,
+            is_active=voucher.is_active,
+            expires_at=voucher.expires_at,
+            created_at=voucher.created_at,
+            code=plaintext,
+        )
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="The voucher could not be saved. Please retry.",
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.get(
+    "/vouchers",
+    response_model=list[VoucherRead],
+)
+def list_token_vouchers(
+    player: PlayerAccount = Depends(get_current_player),
+    db: Session = Depends(get_db),
+):
+    """List the authenticated owner's vouchers and redemption status.
+
+    Only the redeemer's display name is returned. Account IDs and email
+    addresses are intentionally excluded from this owner-facing response.
+    """
+    rows = db.execute(
+        select(AccessCode, PlayerAccount.display_name)
+        .outerjoin(
+            PlayerAccount,
+            AccessCode.redeemed_by_player_id == PlayerAccount.id,
+        )
+        .where(
+            AccessCode.owner_player_id == player.id,
+            AccessCode.mode == "token_voucher",
+        )
+        .order_by(AccessCode.created_at.desc())
+    ).all()
+
+    now = utc_now()
+    results = []
+
+    for voucher, redeemer_display_name in rows:
+        if voucher.redeemed_at is not None:
+            voucher_status = "redeemed"
+        elif voucher.revoked_at is not None or not voucher.is_active:
+            voucher_status = "revoked"
+        elif (
+            voucher.expires_at is not None
+            and as_utc(voucher.expires_at) <= now
+        ):
+            voucher_status = "expired"
+        else:
+            voucher_status = "active"
+
+        results.append(
+            VoucherRead(
+                id=voucher.id,
+                label=voucher.label,
+                voucher_tokens=voucher.voucher_tokens,
+                is_active=voucher.is_active,
+                expires_at=voucher.expires_at,
+                revoked_at=voucher.revoked_at,
+                created_at=voucher.created_at,
+                redeemed_at=voucher.redeemed_at,
+                redeemed_by_display_name=(
+                    redeemer_display_name
+                    if voucher.redeemed_at is not None
+                    else None
+                ),
+                status=voucher_status,
+            )
+        )
+
+    return results
+
+
+
+@router.post(
+    "/vouchers/redeem",
+    response_model=VoucherRedeemRead,
+)
+def redeem_token_voucher(
+    payload: VoucherRedeemRequest,
+    player: PlayerAccount = Depends(get_current_player),
+    db: Session = Depends(get_db),
+):
+    """Transfer whole tokens from a voucher owner to this signed-in player.
+
+    The voucher row serializes competing redemption attempts for the same
+    code. Wallet rows are locked in sorted player-ID order to reduce
+    deadlocks when two transfers happen in opposite directions.
+
+    Both ledger entries and the redeemed marker are committed together.
+    Existing fractional puzzle credits are never changed.
+    """
+    try:
+        # Lock the receiving account before creating or locking its
+        # persistent attempt bucket.
+        locked_player = db.scalar(
+            select(PlayerAccount)
+            .where(PlayerAccount.id == player.id)
+            .with_for_update()
+        )
+
+        if locked_player is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The signed-in WordQuest account is unavailable.",
+            )
+
+        attempts = get_player_attempt_record(db, locked_player.id)
+
+        if is_attempt_locked(attempts):
+            until = as_utc(attempts.locked_until)
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    "Too many incorrect voucher attempts. Try again after "
+                    f"{until.isoformat()}."
+                ),
+            )
+
+        voucher = get_access_code_by_value(db, payload.code, lock=True)
+
+        if (
+            voucher is None
+            or voucher.mode != "token_voucher"
+            or not code_is_usable(voucher)
+            or voucher.redeemed_at is not None
+        ):
+            record_failed_attempt(attempts)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The voucher code is invalid or unavailable.",
+            )
+
+        # A voucher cannot be redeemed by its own owner.
+        if voucher.owner_player_id == locked_player.id:
+            record_failed_attempt(attempts)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You cannot redeem your own voucher.",
+            )
+
+        owner = db.scalar(
+            select(PlayerAccount).where(
+                PlayerAccount.id == voucher.owner_player_id
+            )
+        )
+
+        if owner is None:
+            record_failed_attempt(attempts)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The voucher code is invalid or unavailable.",
+            )
+
+        # Lock both existing wallets in deterministic player-ID order.
+        # Account linking normally creates wallets. If either wallet is
+        # missing, the helper fails safely; the account must initialise its
+        # wallet through the normal wallet flow before redemption is retried.
+        wallets_by_player_id: dict[str, TokenWallet] = {}
+
+        for player_id in sorted((locked_player.id, owner.id)):
+            account = (
+                locked_player
+                if player_id == locked_player.id
+                else owner
+            )
+            wallets_by_player_id[player_id] = (
+                _get_locked_wallet(db, account)
+            )
+
+        owner_wallet = wallets_by_player_id[owner.id]
+        recipient_wallet = wallets_by_player_id[locked_player.id]
+        token_amount = voucher.voucher_tokens
+
+        if owner_wallet.balance < token_amount:
+            # Do not charge the recipient or consume the voucher when
+            # the owner no longer has enough whole tokens.
+            reset_attempts(attempts)
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The voucher owner does not currently have enough "
+                    "whole tokens to complete this transfer. Please "
+                    "contact them."
+                ),
+            )
+
+        # Transfer whole tokens only. Preserve both puzzle-credit
+        # remainders exactly as they were before redemption.
+        owner_wallet.balance -= token_amount
+        recipient_wallet.balance += token_amount
+
+        # The unique idempotency keys provide an additional safeguard
+        # against duplicate ledger entries for this voucher.
+        db.add_all([
+            TokenTransaction(
+                player_id=owner.id,
+                wallet_id=owner_wallet.id,
+                amount=-token_amount,
+                transaction_type="token_voucher_transfer",
+                description=(
+                    f"Transferred {token_amount} tokens by voucher"
+                ),
+                idempotency_key=f"voucher:{voucher.id}:debit",
+                metadata_json={
+                    "voucher_id": voucher.id,
+                    "recipient_player_id": locked_player.id,
+                },
+            ),
+            TokenTransaction(
+                player_id=locked_player.id,
+                wallet_id=recipient_wallet.id,
+                amount=token_amount,
+                transaction_type="token_voucher_transfer",
+                description=(
+                    f"Received {token_amount} tokens by voucher"
+                ),
+                idempotency_key=f"voucher:{voucher.id}:credit",
+                metadata_json={
+                    "voucher_id": voucher.id,
+                    "owner_player_id": owner.id,
+                },
+            ),
+        ])
+
+        voucher.redeemed_by_player_id = locked_player.id
+        voucher.redeemed_at = utc_now()
+        voucher.is_active = False
+
+        reset_attempts(attempts)
+
+        # Wallet changes, ledger entries and voucher state are atomic.
+        db.commit()
+
+        return VoucherRedeemRead(
+            success=True,
+            message=(
+                f"{token_amount} tokens have been added to your wallet."
+            ),
+            tokens_transferred=token_amount,
+            owner_display_name=owner.display_name,
+        )
+
+    except HTTPException:
+        # Failed-code counters are committed before their HTTP error
+        # is raised. Roll back only if a transaction remains open.
+        if db.in_transaction():
+            db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The voucher transfer could not be saved. Please retry.",
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.post(
     "/activate",
     response_model=AccessCodeActivationRead,
 )
@@ -302,7 +629,7 @@ def activate_access_code(
                 detail="The access code is invalid or unavailable.",
             )
 
-        if not code_is_usable(code):
+        if code.mode == "token_voucher" or not code_is_usable(code):
             record_failed_attempt(attempts)
             db.commit()
             raise HTTPException(
@@ -407,7 +734,7 @@ def get_device_activation(
 
     grant, code = row
 
-    if not code_is_usable(code):
+    if code.mode == "token_voucher" or not code_is_usable(code):
         grant.is_active = False
         db.commit()
         return AccessCodeActivationRead(
@@ -475,6 +802,12 @@ def revoke_access_code(
     try:
         code = _owner_code(db, player, code_id, lock=True)
 
+        if code.mode == "token_voucher" and code.redeemed_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This voucher has already been redeemed and cannot be revoked.",
+            )
+
         if not code.is_active:
             return AccessCodeActionRead(
                 success=True,
@@ -485,7 +818,7 @@ def revoke_access_code(
 
         if code.mode == "prepaid" and code.remaining_credits > 0:
             refunded = code.remaining_credits
-            wallet = _get_or_create_locked_wallet(db, player)
+            wallet = _get_locked_wallet(db, player)
             _set_wallet_credits(
                 wallet,
                 _wallet_credits(wallet) + refunded,
@@ -551,6 +884,15 @@ def refresh_access_code(
     """
     try:
         old = _owner_code(db, player, code_id, lock=True)
+
+        if old.mode == "token_voucher":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Token vouchers cannot be refreshed. Revoke the unused "
+                    "voucher and create a new one."
+                ),
+            )
 
         if not code_is_usable(old):
             raise HTTPException(

@@ -98,6 +98,28 @@ def test_attempt_key_is_stable_and_device_specific(access_code_pepper):
     assert "device-one" not in first
 
 
+def test_player_attempt_key_is_stable_and_account_specific(access_code_pepper):
+    """The same account gets a stable key, distinct from other accounts."""
+    first = access_codes.make_player_attempt_key("player-one")
+    second = access_codes.make_player_attempt_key("player-one")
+    third = access_codes.make_player_attempt_key("player-two")
+
+    assert first == second
+    assert first != third
+    assert len(first) == 64
+    assert "player-one" not in first
+
+
+def test_player_attempt_key_is_separate_from_device_namespace(access_code_pepper):
+    """Account voucher attempts must not share a device activation bucket."""
+    player_key = access_codes.make_player_attempt_key("same-id")
+    device_key = access_codes.make_attempt_key("same-id")
+
+    assert player_key != device_key
+    assert len(player_key) == 64
+    assert len(device_key) == 64
+
+
 def test_five_failed_attempts_trigger_lockout(monkeypatch):
     """The fifth failure must activate the 15-minute lockout."""
     now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)

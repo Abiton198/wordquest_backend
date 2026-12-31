@@ -261,9 +261,11 @@ def _itn_parameter_string(
             f"{key}={quote_plus(str(value), safe='')}"
         )
 
-    if passphrase is not None:
+    # Append a passphrase only when one is actually configured.
+    # None, empty strings, and whitespace-only values mean no passphrase.
+    if passphrase and passphrase.strip():
         encoded_parts.append(
-            "passphrase=" + quote_plus(passphrase, safe="")
+            "passphrase=" + quote_plus(passphrase.strip(), safe="")
         )
 
     return "&".join(encoded_parts)

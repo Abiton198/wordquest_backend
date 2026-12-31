@@ -88,6 +88,48 @@ def make_attempt_key(device_id: str) -> str:
     return hmac.new(_get_pepper(), message, hashlib.sha256).hexdigest()
 
 
+def make_player_attempt_key(player_id: str) -> str:
+    """Create a separate non-reversible rate-limit key for an account.
+
+    Voucher redemption uses account authentication rather than device
+    authentication. A separate namespace prevents failed voucher guesses
+    from affecting the existing device activation attempt counter.
+    """
+    message = f"access-attempt:player:{player_id}".encode("utf-8")
+    return hmac.new(_get_pepper(), message, hashlib.sha256).hexdigest()
+
+
+def get_player_attempt_record(
+    db: Session,
+    player_id: str,
+) -> AccessCodeAttempt:
+    """Retrieve or create the account's persistent voucher attempt bucket.
+
+    The caller must lock the corresponding PlayerAccount row first. This
+    serializes first-time bucket creation for concurrent requests belonging
+    to the same account.
+    """
+    key = make_player_attempt_key(player_id)
+    record = db.scalar(
+        select(AccessCodeAttempt)
+        .where(AccessCodeAttempt.attempt_key == key)
+        .with_for_update()
+    )
+
+    if record is None:
+        now = utc_now()
+        record = AccessCodeAttempt(
+            attempt_key=key,
+            failed_attempts=0,
+            window_started_at=now,
+            last_attempt_at=now,
+        )
+        db.add(record)
+        db.flush()
+
+    return record
+
+
 def get_attempt_record(
     db: Session,
     device_id: str,
