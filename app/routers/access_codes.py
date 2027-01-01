@@ -10,8 +10,8 @@ Unused prepaid credits are returned when the owner revokes a code.
 from datetime import datetime, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,9 +19,11 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.player import (
     AccessCode,
+    AccessCodeEnrollment,
     DeviceAccessGrant,
     PlayerAccount,
     PlayerDevice,
+    PuzzlePlay,
     TokenTransaction,
     TokenWallet,
 )
@@ -31,6 +33,7 @@ from app.schemas.access_code import (
     AccessCodeActivationRequest,
     AccessCodeCreateRequest,
     AccessCodeCreatedRead,
+    AccessCodeMemberRead,
     AccessCodeRead,
     VoucherCreateRequest,
     VoucherCreatedRead,
@@ -39,6 +42,7 @@ from app.schemas.access_code import (
     VoucherRedeemRead,
 )
 
+from app.services.firebase_auth import verify_firebase_id_token
 from app.services.player_auth import get_current_player, get_device
 
 from app.services.access_codes import (
@@ -220,6 +224,7 @@ def create_access_code(
             code_hash=digest,
             mode=payload.mode,
             label=payload.label,
+            max_members=payload.max_members,
             allocated_credits=allocated,
             remaining_credits=allocated,
             used_credits=0,
@@ -267,12 +272,82 @@ def list_access_codes(
     player: PlayerAccount = Depends(get_current_player),
     db: Session = Depends(get_db),
 ):
-    """List the authenticated owner's codes without exposing plaintext."""
-    return db.scalars(
+    """List the owner's prepaid and Shared Wallet codes without secrets.
+
+    Token vouchers have their own /vouchers endpoint and are intentionally
+    excluded here.
+
+    For Shared Wallet entries, member history is assembled from enrollment
+    records and successful code_wallet PuzzlePlay rows. The query returns
+    only display names and usage dates/counts, never account IDs or emails.
+    """
+    codes = db.scalars(
         select(AccessCode)
-        .where(AccessCode.owner_player_id == player.id)
+        .where(
+            AccessCode.owner_player_id == player.id,
+            AccessCode.mode.in_(("prepaid", "shared_wallet")),
+        )
         .order_by(AccessCode.created_at.desc())
     ).all()
+
+    results = []
+
+    for code in codes:
+        code_read = AccessCodeRead.model_validate(code)
+
+        # Prepaid codes do not have reusable account memberships.
+        if code.mode != "shared_wallet":
+            results.append(code_read)
+            continue
+
+        # Count only successful puzzle starts funded by this exact code
+        # and attributed to the enrolled member account.
+        member_rows = db.execute(
+            select(
+                AccessCodeEnrollment,
+                PlayerAccount.display_name,
+                func.count(PuzzlePlay.id),
+            )
+            .outerjoin(
+                PlayerAccount,
+                PlayerAccount.id == AccessCodeEnrollment.player_id,
+            )
+            .outerjoin(
+                PuzzlePlay,
+                and_(
+                    PuzzlePlay.access_code_id == AccessCodeEnrollment.access_code_id,
+                    PuzzlePlay.player_id == AccessCodeEnrollment.player_id,
+                    PuzzlePlay.access_type == "code_wallet",
+                ),
+            )
+            .where(AccessCodeEnrollment.access_code_id == code.id)
+            .group_by(
+                AccessCodeEnrollment.id,
+                PlayerAccount.display_name,
+            )
+            .order_by(AccessCodeEnrollment.enrolled_at.asc())
+        ).all()
+
+        members = [
+            AccessCodeMemberRead(
+                display_name=display_name or "WordQuest member",
+                enrolled_at=enrollment.enrolled_at,
+                last_used_at=enrollment.last_used_at,
+                puzzle_count=puzzle_count,
+            )
+            for enrollment, display_name, puzzle_count in member_rows
+        ]
+
+        results.append(
+            code_read.model_copy(
+                update={
+                    "member_count": len(members),
+                    "members": members,
+                }
+            )
+        )
+
+    return results
 
 
 @router.post(
@@ -595,6 +670,7 @@ def redeem_token_voucher(
 )
 def activate_access_code(
     payload: AccessCodeActivationRequest,
+    authorization: str | None = Header(default=None),
     device: PlayerDevice = Depends(get_device),
     db: Session = Depends(get_db),
 ):
@@ -643,6 +719,102 @@ def activate_access_code(
                 status_code=402,
                 detail="This prepaid access code has no credits remaining.",
             )
+
+        # Shared Wallet access is restricted to a registered account whose
+        # existing WordQuest device is already linked to that same account.
+        # Prepaid codes intentionally retain their guest-device compatibility.
+        if code.mode == "shared_wallet":
+            if not locked_device.player_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "A Shared Wallet requires a registered WordQuest "
+                        "account. Sign in and link this device first."
+                    ),
+                )
+
+            if not authorization:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=(
+                        "Please sign in again before activating a Shared Wallet."
+                    ),
+                )
+
+            scheme, separator, firebase_token = authorization.partition(" ")
+            if (
+                not separator
+                or scheme.lower() != "bearer"
+                or not firebase_token.strip()
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="A valid Firebase sign-in is required.",
+                )
+
+            claims = verify_firebase_id_token(firebase_token.strip())
+            firebase_uid = claims.get("uid")
+
+            if not firebase_uid:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="The Firebase sign-in token is invalid.",
+                )
+
+            signed_in_player = db.scalar(
+                select(PlayerAccount).where(
+                    PlayerAccount.firebase_uid == firebase_uid
+                )
+            )
+
+            if (
+                signed_in_player is None
+                or str(signed_in_player.id) != str(locked_device.player_id)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "The signed-in account does not match the account "
+                        "linked to this device."
+                    ),
+                )
+
+            # The access-code row is already locked above. That lock
+            # serializes first-time enrollments and membership-cap checks
+            # for this particular Shared Wallet code.
+            enrollment = db.scalar(
+                select(AccessCodeEnrollment)
+                .where(
+                    AccessCodeEnrollment.access_code_id == code.id,
+                    AccessCodeEnrollment.player_id == signed_in_player.id,
+                )
+                .with_for_update()
+            )
+
+            if enrollment is None:
+                if code.max_members is not None:
+                    enrolled_count = len(
+                        db.scalars(
+                            select(AccessCodeEnrollment.id).where(
+                                AccessCodeEnrollment.access_code_id == code.id
+                            )
+                        ).all()
+                    )
+
+                    if enrolled_count >= code.max_members:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                "This Shared Wallet has reached its "
+                                "membership limit."
+                            ),
+                        )
+
+                enrollment = AccessCodeEnrollment(
+                    access_code_id=code.id,
+                    player_id=signed_in_player.id,
+                )
+                db.add(enrollment)
 
         reset_attempts(attempts)
 
@@ -909,6 +1081,7 @@ def refresh_access_code(
             code_hash=digest,
             mode=old.mode,
             label=old.label,
+            max_members=old.max_members,
             allocated_credits=(
                 old.remaining_credits if old.mode == "prepaid" else 0
             ),

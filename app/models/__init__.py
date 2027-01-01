@@ -10,6 +10,7 @@ from app.models.purchase import TokenPurchase
 from app.models.player import (
     AccessCode,
     AccessCodeAttempt,
+    AccessCodeEnrollment,
     DeviceAccessGrant,
     PlayerAccount,
     PlayerDevice,
@@ -34,6 +35,7 @@ __all__ = [
     "PuzzleProgress",
     "AccessCode",
     "AccessCodeAttempt",
+    "AccessCodeEnrollment",
     "DeviceAccessGrant",
     "TokenPurchase",
 ]

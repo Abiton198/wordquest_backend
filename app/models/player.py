@@ -309,9 +309,11 @@ class PuzzlePlay(Base):
     A PuzzlePlay row is created only after the puzzle has been generated
     successfully.
 
-    access_type identifies whether the player used:
+    access_type identifies how the puzzle was funded:
         - free: one device free-play allowance.
-        - token: one allocated purchased puzzle credit.
+        - token: one personal wallet puzzle credit.
+        - code_prepaid: one reserved prepaid-code puzzle credit.
+        - code_wallet: one puzzle credit from a Shared Wallet owner's wallet.
 
     idempotency_key is supplied by the frontend and must remain the same
     when retrying the same start request.
@@ -427,6 +429,14 @@ class AccessCode(Base):
             name="ck_access_codes_mode",
         ),
         CheckConstraint(
+            "max_members IS NULL OR max_members > 0",
+            name="ck_access_codes_max_members_positive",
+        ),
+        CheckConstraint(
+            "mode = 'shared_wallet' OR max_members IS NULL",
+            name="ck_access_codes_member_limit_shared_only",
+        ),
+        CheckConstraint(
             "("
             "mode = 'shared_wallet' AND allocated_credits = 0 "
             "AND remaining_credits = 0 AND voucher_tokens = 0"
@@ -492,9 +502,17 @@ class AccessCode(Base):
         nullable=False,
     )
 
-    # Optional owner-friendly name, e.g. "Family" or "School group".
+    # Optional owner-friendly name, e.g. "Family" or "Friends".
     label: Mapped[str | None] = mapped_column(
         String(80),
+        nullable=True,
+    )
+
+    # Shared Wallet membership limit.
+    # NULL means unlimited; a positive integer caps unique enrolled accounts.
+    # This field must remain NULL for prepaid codes and token vouchers.
+    max_members: Mapped[int | None] = mapped_column(
+        Integer,
         nullable=True,
     )
 
@@ -569,6 +587,63 @@ class AccessCode(Base):
         default=utc_now,
         onupdate=utc_now,
         nullable=False,
+    )
+
+
+class AccessCodeEnrollment(Base):
+    """A registered account enrolled in a reusable Shared Wallet code.
+
+    The unique access-code/account pair ensures that activating the same
+    code again from another device does not consume another membership slot.
+
+    Enrollment records are retained when a code is revoked or expires so
+    the owner can still review the code's historical membership and usage.
+    """
+
+    __tablename__ = "access_code_enrollments"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "access_code_id",
+            "player_id",
+            name="uq_access_code_enrollments_code_player",
+        ),
+        Index(
+            "ix_access_code_enrollments_code",
+            "access_code_id",
+        ),
+        Index(
+            "ix_access_code_enrollments_player",
+            "player_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=new_id,
+    )
+
+    access_code_id: Mapped[str] = mapped_column(
+        ForeignKey("access_codes.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    player_id: Mapped[str] = mapped_column(
+        ForeignKey("player_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    enrolled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    # Updated when this account successfully uses the Shared Wallet.
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
 

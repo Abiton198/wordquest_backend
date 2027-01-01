@@ -16,6 +16,7 @@ class AccessCodeCreateRequest(BaseModel):
     mode: Literal["prepaid", "shared_wallet"]
     label: str | None = Field(default=None, max_length=80)
     credits: int | None = Field(default=None, ge=1, le=100000)
+    max_members: int | None = Field(default=None, ge=1, le=100000)
     expires_at: datetime | None = None
 
     @model_validator(mode="after")
@@ -25,6 +26,11 @@ class AccessCodeCreateRequest(BaseModel):
 
         if self.mode == "shared_wallet" and self.credits is not None:
             raise ValueError("Shared-wallet codes cannot have an allocation.")
+
+        if self.mode != "shared_wallet" and self.max_members is not None:
+            raise ValueError(
+                "Membership limits are available only for Shared Wallet codes."
+            )
 
         if self.expires_at is not None and self.expires_at.tzinfo is None:
             raise ValueError("Expiration timestamps must include a timezone.")
@@ -38,12 +44,26 @@ class AccessCodeActivationRequest(BaseModel):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class AccessCodeMemberRead(BaseModel):
+    """Safe owner-visible usage details for one enrolled Shared Wallet member.
+
+    Account identifiers and email addresses are deliberately excluded.
+    puzzle_count counts successful puzzle starts funded by this code.
+    """
+
+    display_name: str
+    enrolled_at: datetime
+    last_used_at: datetime | None
+    puzzle_count: int = 0
+
+
 class AccessCodeRead(BaseModel):
     """Owner-visible code details. The secret code is never included."""
 
     id: str
     mode: str
     label: str | None
+    max_members: int | None
     allocated_credits: int
     remaining_credits: int
     used_credits: int
@@ -51,6 +71,12 @@ class AccessCodeRead(BaseModel):
     expires_at: datetime | None
     revoked_at: datetime | None
     created_at: datetime
+
+    # These fields are populated by the owner list endpoint for Shared
+    # Wallet codes. They remain empty for prepaid codes and create/refresh
+    # responses, preserving compatibility with those existing operations.
+    member_count: int = 0
+    members: list[AccessCodeMemberRead] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
